@@ -4,6 +4,7 @@ from ast import literal_eval
 from contextlib import redirect_stdout
 import io
 import json
+import shutil
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
@@ -150,3 +151,163 @@ class NotebookTests(unittest.TestCase):
             self.assertEqual({p.name: p.read_bytes() for p in root.iterdir()}, expected)
             state["exporter"](tables, root)
             self.assertEqual(list(pd.read_csv(root / "all_qcm.csv").Question), list(tables))
+
+    def test_scoring_key_must_match_the_visible_correction(self):
+        quiz, questions = self.quiz()
+        questions[-1]["Reponse_preprocess"] = "['B']"
+        with patch("builtins.input", return_value="q") as ask, redirect_stdout(io.StringIO()):
+            with self.assertRaises(ValueError):
+                quiz(questions)
+            ask.assert_not_called()
+
+    def test_stale_session_cannot_erase_another_students_progress(self):
+        quiz, questions = self.quiz()
+        with TemporaryDirectory() as folder, patch("random.shuffle"), redirect_stdout(io.StringIO()) as output:
+            root = Path(folder)
+            replies = iter(["A", "Q"])
+
+            def overlap(_):
+                answer = next(replies)
+                if answer == "A":
+                    with patch("builtins.input", side_effect=["A", "B", "Q"]):
+                        quiz(questions, root)
+                return answer
+
+            with patch("builtins.input", side_effect=overlap):
+                quiz(questions, root)
+            checkpoint, = root.glob("*.json")
+            self.assertEqual(json.loads(checkpoint.read_text())["acquis"], [0, 1])
+
+            def stale_completion(_):
+                with patch("builtins.input", side_effect=["A", "Q"]):
+                    quiz(questions, root)
+                return "C"
+
+            with patch("builtins.input", side_effect=stale_completion):
+                quiz(questions, root)
+            self.assertEqual(json.loads(checkpoint.read_text())["essais"], 3)
+            self.assertIn("autre séance", output.getvalue())
+            with patch("builtins.input", side_effect=["C"]):
+                quiz(questions, root)
+            self.assertFalse(list(root.iterdir()))
+
+    def test_interruption_during_publication_rolls_back_old_and_new_csv(self):
+        state = {}
+        exec(first_cell("preprocess"), state)
+        tables = {name: pd.DataFrame({"Question": [name]}) for name in ["first", "new", "second"]}
+        replace = Path.replace
+        for error in (KeyboardInterrupt, OSError):
+            with self.subTest(error=error), TemporaryDirectory() as directory:
+                root = Path(directory)
+                expected = {name + ".csv": b"old" for name in ("first", "second", "all_qcm")}
+                for name, previous in expected.items():
+                    (root / name).write_bytes(previous)
+
+                def stop(file, target):
+                    if file.name == "second.csv":
+                        raise error
+                    return replace(file, target)
+
+                with patch.object(Path, "replace", stop), self.assertRaises(error):
+                    state["exporter"](tables, root)
+                self.assertEqual({p.name: p.read_bytes() for p in root.iterdir()}, expected)
+                state["exporter"](tables, root)
+                self.assertEqual(list(pd.read_csv(root / "all_qcm.csv").Question), list(tables))
+
+    def test_incomplete_rollback_keeps_the_originals_and_stops_a_second_export(self):
+        state = {}
+        exec(first_cell("preprocess"), state)
+        tables = {name: pd.DataFrame({"Question": [name]}) for name in ("first", "second")}
+        replace = Path.replace
+
+        def unavailable(file, target):
+            if file.name == "second.csv" or file.parent.name == "anciens":
+                raise OSError("storage unavailable")
+            return replace(file, target)
+
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            for name in (*tables, "all_qcm"):
+                (root / f"{name}.csv").write_bytes(b"prior " + name.encode())
+            with patch.object(Path, "replace", unavailable), self.assertRaisesRegex(RuntimeError, "anciens"):
+                state["exporter"](tables, root)
+            backups = root / ".qcm-publication" / "anciens"
+            with self.assertRaisesRegex(RuntimeError, "interrompue"):
+                state["exporter"](tables, root)
+            self.assertEqual((root / "second.csv").read_bytes(), b"prior second")
+            self.assertEqual((root / "all_qcm.csv").read_bytes(), b"prior all_qcm")
+            self.assertEqual((backups / "first.csv").read_bytes(), b"prior first")
+
+    def test_abandoned_lock_does_not_destroy_a_checkpoint_or_interrupt_a_review(self):
+        quiz, questions = self.quiz()
+        with TemporaryDirectory() as folder, patch("random.shuffle"), redirect_stdout(io.StringIO()) as output:
+            root = Path(folder)
+            with patch("builtins.input", side_effect=["A", "Q"]):
+                quiz(questions, root)
+            checkpoint, = root.glob("*.json")
+            before = checkpoint.read_bytes()
+            lock = checkpoint.with_suffix(".lock")
+            lock.mkdir()
+            draft = lock / "progression.json"
+            draft.write_bytes(b"partial")
+            with patch("builtins.input", side_effect=["B", "C"]):
+                quiz(questions, root)
+            self.assertIn("3/3 questions maîtrisées", output.getvalue())
+            self.assertIn("autre séance", output.getvalue())
+            self.assertEqual(checkpoint.read_bytes(), before)
+            self.assertEqual(draft.read_bytes(), b"partial")
+            draft.unlink()
+            lock.rmdir()
+            with patch("builtins.input", side_effect=["B", "C"]):
+                quiz(questions, root)
+            self.assertEqual(list(root.iterdir()), [])
+
+    def test_chapter_names_cannot_replace_the_quiz_or_collide_by_case(self):
+        state = {}
+        exec(first_cell("preprocess"), state)
+        table = pd.DataFrame({"Question": ["Question"]})
+        for names in [("First", "first"), ("ALL_QCM",)]:
+            with self.subTest(names=names), TemporaryDirectory() as folder:
+                root = Path(folder)
+                with self.assertRaises(ValueError):
+                    state["exporter"](dict.fromkeys(names, table), root)
+                self.assertEqual(list(root.iterdir()), [])
+
+    def test_csv_text_that_looks_like_a_missing_value_survives_the_round_trip(self):
+        _, questions = self.quiz()
+        titles = ["NA", "null", "001"]
+        for question, title in zip(questions, titles):
+            question.update(Question=title, file="chapitre2")
+        table = pd.DataFrame(questions)
+        content = io.StringIO(table.to_csv(index=False))
+        read_csv = pd.read_csv
+        state = {}
+        with patch.object(pd, "read_csv", lambda source, **options: read_csv(content, **options)):
+            with patch("builtins.input", return_value="q"), redirect_stdout(io.StringIO()):
+                exec(first_cell("qcm_questioner"), state)
+        self.assertEqual(state["selection"].Question.tolist(), titles)
+
+    def test_only_complete_previous_csv_files_appear_in_the_recovery_folder(self):
+        state = {}
+        exec(first_cell("preprocess"), state)
+        tables = {name: pd.DataFrame({"Question": [name]}) for name in ("first", "second")}
+        copy = shutil.copy2
+        observed = {}
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            for name in tables:
+                (root / f"{name}.csv").write_bytes(b"complete")
+
+            def interrupted(source, target):
+                if source.name == "second.csv":
+                    target.write_bytes(b"partial")
+                    backups = root / ".qcm-publication" / "anciens"
+                    observed.update({p.name: p.read_bytes() for p in backups.iterdir()})
+                    raise KeyboardInterrupt
+                return copy(source, target)
+
+            with patch.object(shutil, "copy2", interrupted), self.assertRaises(KeyboardInterrupt):
+                state["exporter"](tables, root)
+            self.assertEqual(observed, {"first.csv": b"complete"})
+            self.assertEqual({p.name: p.read_bytes() for p in root.iterdir()},
+                             {"first.csv": b"complete", "second.csv": b"complete"})
